@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Шахматы</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+:root{--bg:var(--tg-theme-bg-color,#17212b);--fg:var(--tg-theme-text-color,#fff);--btn:var(--tg-theme-button-color,#3390ec);--btnfg:var(--tg-theme-button-text-color,#fff);--s:min(12vw,8.5vh,60px)}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+body{background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:12px;user-select:none;text-align:center}
+.hidden{display:none!important}
+button{background:var(--btn);color:var(--btnfg);border:0;border-radius:12px;padding:14px 18px;font-size:16px;cursor:pointer}
+#menu,#search{display:flex;flex-direction:column;gap:12px;width:100%;max-width:320px}
+#game{display:flex;flex-direction:column;align-items:center;gap:10px}
+#board{display:grid;grid-template-columns:repeat(8,var(--s));grid-template-rows:repeat(8,var(--s));border-radius:6px;overflow:hidden}
+.c{display:flex;align-items:center;justify-content:center;font-size:calc(var(--s)*.8);line-height:1;position:relative;background:#eeeed2}
+.c.d{background:#769656}
+.c.last{box-shadow:inset 0 0 0 100px rgba(255,230,0,.4)}
+.c.sel{box-shadow:inset 0 0 0 100px rgba(30,140,255,.45)}
+.c.chk{background:#e5534b}
+.c.hint::after{content:"";position:absolute;width:28%;height:28%;border-radius:50%;background:rgba(0,0,0,.3)}
+.w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000}
+.b{color:#111}
+.player{display:flex;align-items:center;justify-content:center;gap:8px}
+.ava{width:34px;height:34px;border-radius:50%;object-fit:cover;background:var(--btn);color:var(--btnfg);display:flex;align-items:center;justify-content:center;font-weight:700}
+#link{font-size:13px;word-break:break-all;user-select:text}
+#promo{display:flex;gap:8px}
+#promo button{font-size:32px;padding:6px 14px}
+</style>
+</head>
+<body>
+
+<div id="menu">
+  <h1>♞ Шахматы</h1>
+  <button id="bOnline">Играть со случайным противником</button>
+  <button id="bFriend">Играть с другом по ссылке</button>
+  <button id="bBot">Играть с компьютером</button>
+  <button id="bLocal">Вдвоём на одном телефоне</button>
+</div>
+
+<div id="search" class="hidden">
+  <h2 id="searchText">Ищем соперника…</h2>
+  <div id="link" class="hidden"></div>
+  <button id="bShare" class="hidden">Отправить другу</button>
+  <button id="bCancel">Отмена</button>
+</div>
+
+<div id="game" class="hidden">
+  <div id="top" class="player"></div>
+  <div id="board"></div>
+  <div id="bottom" class="player"></div>
+  <b id="status"></b>
+  <div id="promo" class="hidden"></div>
+  <button id="bClaim" class="hidden">Забрать победу</button>
+  <button id="bExit">В меню</button>
+</div>
+
+<script>
+/*ENGINE*/
+const START='rnbqkbnrpppppppp'+'.'.repeat(32)+'PPPPPPPPRNBQKBNR';
+function newGame(){return{b:START.split(''),turn:'w',castle:'KQkq',ep:-1,half:0,seen:{}}}
+const colorOf=p=>p==='.'?null:p===p.toUpperCase()?'w':'b';
+const other=c=>c==='w'?'b':'w';
+const DIRS={n:[[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]],b:[[1,1],[1,-1],[-1,1],[-1,-1]],r:[[1,0],[-1,0],[0,1],[0,-1]]};
+DIRS.q=DIRS.k=DIRS.b.concat(DIRS.r);
+const on=(x,y)=>x>=0&&x<8&&y>=0&&y<8;
+
+function attacked(b,sq,by){
+  const x=sq%8,y=sq>>3,is=(i,j,t)=>on(i,j)&&b[j*8+i]===(by==='w'?t.toUpperCase():t);
+  const py=by==='w'?y+1:y-1;
+  if(is(x-1,py,'p')||is(x+1,py,'p'))return true;
+  if(DIRS.n.some(([dx,dy])=>is(x+dx,y+dy,'n')))return true;
+  if(DIRS.k.some(([dx,dy])=>is(x+dx,y+dy,'k')))return true;
+  for(const [list,types] of [[DIRS.r,'rq'],[DIRS.b,'bq']])
+    for(const [dx,dy] of list){
+      let i=x+dx,j=y+dy;
+      while(on(i,j)){
+        const p=b[j*8+i];
+        if(p!=='.'){if(colorOf(p)===by&&types.includes(p.toLowerCase()))return true;break}
+        i+=dx;j+=dy;
+      }
+    }
+  return false;
+}
+const inCheck=(g,c)=>attacked(g.b,g.b.indexOf(c==='w'?'K':'k'),other(c));
+
+function pseudo(g){
+  const out=[],b=g.b,us=g.turn;
+  const add=(f,t,promo)=>out.push({f,t,promo});
+  for(let f=0;f<64;f++){
+    if(colorOf(b[f])!==us)continue;
+    const t=b[f].toLowerCase(),x=f%8,y=f>>3;
+    if(t==='p'){
+      const d=us==='w'?-1:1,ny=y+d,start=us==='w'?6:1,end=us==='w'?0:7;
+      const push=to=>{if(ny===end)for(const p of 'qrbn')add(f,to,p);else add(f,to)};
+      if(b[ny*8+x]==='.'){
+        push(ny*8+x);
+        if(y===start&&b[(y+2*d)*8+x]==='.')add(f,(y+2*d)*8+x);
+      }
+      for(const dx of [-1,1]){
+        if(!on(x+dx,ny))continue;
+        const to=ny*8+x+dx;
+        if(colorOf(b[to])===other(us)||to===g.ep)push(to);
+      }
+      continue;
+    }
+    for(const [dx,dy] of DIRS[t]){
+      let i=x+dx,j=y+dy;
+      while(on(i,j)){
+        const to=j*8+i;
+        if(colorOf(b[to])!==us)add(f,to);
+        if(b[to]!=='.'||t==='n'||t==='k')break;
+        i+=dx;j+=dy;
+      }
+    }
+    if(t==='k'){
+      const row=us==='w'?56:0,them=other(us),K=us==='w'?'K':'k',Q=us==='w'?'Q':'q';
+      if(f===row+4&&!attacked(b,f,them)){
+        if(g.castle.includes(K)&&b[row+5]==='.'&&b[row+6]==='.'&&!attacked(b,row+5,them))add(f,row+6);
+        if(g.castle.includes(Q)&&b[row+3]==='.'&&b[row+2]==='.'&&b[row+1]==='.'&&!attacked(b,row+3,them))add(f,row+2);
+      }
+    }
+  }
+  return out;
+}
+
+function make(g,m){
+  const b=g.b.slice(),p=b[m.f],t=p.toLowerCase(),capture=b[m.t]!=='.';
+  b[m.t]=p;b[m.f]='.';
+  let ep=-1,castle=g.castle;
+  if(t==='p'){
+    if(m.t===g.ep)b[m.t+(g.turn==='w'?8:-8)]='.';
+    if(Math.abs(m.t-m.f)===16)ep=(m.t+m.f)/2;
+    if(m.promo)b[m.t]=g.turn==='w'?m.promo.toUpperCase():m.promo;
+  }
+  if(t==='k'){
+    if(m.t-m.f===2){b[m.f+1]=b[m.f+3];b[m.f+3]='.'}
+    if(m.f-m.t===2){b[m.f-1]=b[m.f-4];b[m.f-4]='.'}
+    castle=castle.replace(g.turn==='w'?/[KQ]/g:/[kq]/g,'');
+  }
+  for(const [sq,flag] of [[63,'K'],[56,'Q'],[7,'k'],[0,'q']])
+    if(m.f===sq||m.t===sq)castle=castle.replace(flag,'');
+  return{b,turn:other(g.turn),castle,ep,half:t==='p'||capture?0:g.half+1,seen:g.seen};
+}
+const legal=g=>pseudo(g).filter(m=>!inCheck(make(g,m),g.turn));
+
+function remember(g){
+  const ep=legal(g).some(m=>m.t===g.ep&&g.b[m.f].toLowerCase()==='p')?g.ep:-1;
+  const key=g.b.join('')+g.turn+g.castle+ep;
+  g.seen[key]=(g.seen[key]||0)+1;
+  return g.seen[key];
+}
+function result(g,times){
+  if(!legal(g).length)return inCheck(g,g.turn)?{winner:other(g.turn),text:'Мат'}:{winner:null,text:'Пат'};
+  if(g.half>=100)return{winner:null,text:'Ничья: правило 50 ходов'};
+  if(times>=3)return{winner:null,text:'Ничья: троекратное повторение'};
+  const rest=g.b.map((p,i)=>({p:p.toLowerCase(),c:(i%8+(i>>3))%2})).filter(o=>o.p!=='.'&&o.p!=='k');
+  if(!rest.length||(rest.length===1&&'bn'.includes(rest[0].p))||rest.every(o=>o.p==='b'&&o.c===rest[0].c))
+    return{winner:null,text:'Ничья: недостаточно фигур'};
+  return null;
+}
+
+/* компьютер */
+const VAL={p:100,n:320,b:330,r:500,q:900,k:0};
+function score(g){
+  let s=0;
+  g.b.forEach((p,i)=>{
+    if(p==='.')return;
+    const t=p.toLowerCase(),center=7-Math.abs(i%8-3.5)-Math.abs((i>>3)-3.5);
+    const v=VAL[t]+(t==='k'?0:center*4);
+    s+=colorOf(p)===g.turn?v:-v;
+  });
+  return s;
+}
+function search(g,d,a,beta){
+  if(!d)return score(g);
+  const ms=legal(g);
+  if(!ms.length)return inCheck(g,g.turn)?-100000-d:0;
+  ms.sort((x,y)=>(g.b[y.t]!=='.')-(g.b[x.t]!=='.'));
+  for(const m of ms){
+    const v=-search(make(g,m),d-1,-beta,-a);
+    if(v>=beta)return v;
+    if(v>a)a=v;
+  }
+  return a;
+}
+function botMove(g){
+  let best=-Infinity,pick;
+  for(const m of legal(g)){
+    const v=-search(make(g,m),2,-Infinity,Infinity)+Math.random()*10;
+    if(v>best){best=v;pick=m}
+  }
+  return pick;
+}
+/*END ENGINE*/
+
+/* ===== НАСТРОЙКИ ===== */
+// ссылка на ваше мини-приложение из BotFather, нужна для игры с другом
+const APP_LINK='https://t.me/ИМЯ_БОТА/ИМЯ_ПРИЛОЖЕНИЯ';
+const BROKER='wss://broker.hivemq.com:8884/mqtt';
+const PREFIX='tg-chess-sanya-909/';
+
+const tg=window.Telegram?.WebApp;
+if(tg){tg.ready();tg.expand();tg.disableVerticalSwipes?.()}
+// играть можно только из Telegram (для проверки в браузере удалите эту строку)
+if(!tg?.initData)document.body.innerHTML='<h2>Откройте игру через Telegram</h2>';
+const tgUser=tg?.initDataUnsafe?.user||{};
+const cleanName=n=>String(n||'Игрок').slice(0,30);
+const cleanPhoto=u=>typeof u==='string'&&u.startsWith('https://')?u.slice(0,500):'';
+const myName=cleanName(tgUser.first_name),myPhoto=cleanPhoto(tgUser.photo_url);
+
+const $=id=>document.getElementById(id);
+const GLYPH={k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
+let G,mode,me,sel=-1,last=null,over=null,count=0,session=0;
+let history=[],opp=null,net=null,game=null,lobby=null,client=null;
+const randomId=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),x=>x.toString(16).padStart(2,'0')).join('');
+
+function player(el,name,photo){
+  const key=name+'|'+photo;
+  if(el.dataset.key===key)return;
+  el.dataset.key=key;el.textContent='';
+  const letter=document.createElement('span');letter.className='ava';letter.textContent=[...name][0]||'?';
+  let ava=letter;
+  if(photo){ava=document.createElement('img');ava.className='ava';ava.alt='';ava.onerror=()=>ava.replaceWith(letter);ava.src=photo}
+  el.append(ava,name);
+}
+
+function show(id){for(const s of ['menu','search','game'])$(s).classList.toggle('hidden',s!==id)}
+
+function start(newMode,color){
+  mode=newMode;me=color||'w';G=newGame();remember(G);sel=-1;last=null;over=null;count=0;history=[];
+  $('promo').classList.add('hidden');$('bClaim').classList.add('hidden');
+  show('game');draw();
+}
+
+function draw(){
+  const board=$('board');board.innerHTML='';
+  const moves=sel>=0?legal(G).filter(m=>m.f===sel):[];
+  for(let n=0;n<64;n++){
+    const i=me==='b'?63-n:n,p=G.b[i],el=document.createElement('div');
+    el.className='c'+((i%8+(i>>3))%2?' d':'');
+    if(last&&(i===last.f||i===last.t))el.classList.add('last');
+    if(i===sel)el.classList.add('sel');
+    if(p.toLowerCase()==='k'&&colorOf(p)===G.turn&&inCheck(G,G.turn))el.classList.add('chk');
+    if(moves.some(m=>m.t===i))el.classList.add('hint');
+    if(p!=='.'){
+      const s=document.createElement('span');
+      s.className=colorOf(p);s.textContent=GLYPH[p.toLowerCase()]+'\uFE0E';el.appendChild(s);
+    }
+    el.onclick=()=>tap(i);
+    board.appendChild(el);
+  }
+  if(mode==='online')player($('top'),opp.name+(game.away?' — отключился':''),opp.photo);
+  else player($('top'),mode==='bot'?'Компьютер':'Чёрные','');
+  if(mode==='local')player($('bottom'),'Белые','');
+  else player($('bottom'),myName+' (вы)',myPhoto);
+  let text;
+  if(over)text=over.text+(over.winner?' — победили '+(over.winner==='w'?'белые':'чёрные'):'');
+  else if(mode==='local')text=G.turn==='w'?'Ход белых':'Ход чёрных';
+  else text=G.turn===me?'Ваш ход':'Ход соперника';
+  $('status').textContent=text;
+  $('bExit').textContent=mode==='online'&&!over?'Сдаться':'В меню';
+}
+
+function tap(i){
+  if(over||(mode!=='local'&&G.turn!==me)||!$('promo').classList.contains('hidden'))return;
+  const options=legal(G).filter(m=>m.f===sel&&m.t===i);
+  if(!options.length){sel=colorOf(G.b[i])===G.turn&&sel!==i?i:-1;draw();return}
+  if(options.length===1)return play(options[0]);
+  const box=$('promo');box.innerHTML='';box.classList.remove('hidden');
+  for(const m of options){
+    const b=document.createElement('button');b.textContent=GLYPH[m.promo]+'\uFE0E';
+    b.onclick=()=>{box.classList.add('hidden');play(m)};
+    box.appendChild(b);
+  }
+}
+
+function apply(m){
+  G=make(G,m);last=m;sel=-1;count++;
+  over=result(G,remember(G));
+  tg?.HapticFeedback?.impactOccurred('light');
+  draw();
+}
+
+function play(m){
+  apply(m);
+  if(mode==='online'){history.push([m.f,m.t,m.promo||'']);sync()}
+  if(mode==='bot'&&!over){
+    const s=session;
+    setTimeout(()=>{if(s===session)apply(botMove(G))},300);
+  }
+}
+
+/* ===== ОНЛАЙН (MQTT) ===== */
+const send=(topic,data)=>client?.publish(PREFIX+topic,JSON.stringify(data),{qos:1});
+const profile=()=>({name:myName,photo:myPhoto});
+
+function connect(){
+  if(client)return;
+  if(!window.mqtt)throw new Error('mqtt');
+  client=mqtt.connect(BROKER,{clientId:'chess_'+randomId().slice(0,16),connectTimeout:8000,reconnectPeriod:2000});
+  client.on('message',(topic,raw)=>{
+    let d;
+    try{d=JSON.parse(raw.toString())}catch{return}
+    if(!d||typeof d.from!=='string'||!/^[0-9a-f]{24}$/.test(d.from)||d.from===net?.id)return;
+    const t=topic.slice(PREFIX.length);
+    if(game&&t==='g/'+game.id)onGame(d);
+    else if(net&&(t===lobby||t==='p/'+net.id))onMatch(t,d);
+  });
+}
+
+// role: 'any' — случайный соперник, 'host' — жду друга, 'guest' — пришёл по ссылке
+function findPlayer(role,room){
+  toMenu();
+  show('search');
+  $('searchText').textContent=role==='host'?'Ждём друга… Не закрывайте игру':'Ищем соперника…';
+  $('link').classList.toggle('hidden',role!=='host');
+  $('bShare').classList.toggle('hidden',role!=='host');
+  try{connect()}catch{alert('Не удалось загрузить сеть. Проверьте интернет.');return toMenu()}
+  net={id:randomId(),role,pending:null,timer:null,wait:0};
+  lobby=role==='any'?'lobby':'room/'+room;
+  client.subscribe([PREFIX+lobby,PREFIX+'p/'+net.id],{qos:1});
+  const tick=()=>{
+    if(!client.connected){
+      if(++net.wait>8)$('searchText').textContent='Нет связи с сервером, пробуем снова…';
+      return;
+    }
+    net.wait=0;
+    if(role!=='host')send(lobby,{from:net.id,t:'seek'});
+  };
+  net.timer=setInterval(tick,1500);
+  tick();
+}
+
+// рукопожатие: seek → offer → accept → start
+function onMatch(topic,d){
+  const now=Date.now();
+  const free=!net.pending||now-net.pending.at>4000;
+  if(topic===lobby){
+    const mayOffer=net.role==='host'||(net.role==='any'&&net.id<d.from);
+    if(d.t!=='seek'||!mayOffer||!free)return;
+    net.pending={peer:d.from,game:randomId(),color:Math.random()<.5?'w':'b',at:now};
+    send('p/'+d.from,{from:net.id,t:'offer',game:net.pending.game,color:net.pending.color,...profile()});
+    return;
+  }
+  const p=net.pending;
+  if(d.t==='offer'&&free&&net.role!=='host'&&/^[0-9a-f]{24}$/.test(d.game)){
+    net.pending={peer:d.from,game:d.game,color:d.color==='w'?'b':'w',opp:d,at:now};
+    send('p/'+d.from,{from:net.id,t:'accept',game:d.game,...profile()});
+  }else if(p&&p.peer===d.from&&p.game===d.game){
+    if(d.t==='accept'&&!p.opp){
+      send('p/'+d.from,{from:net.id,t:'start',game:p.game});
+      join(p,d);
+    }else if(d.t==='start'&&p.opp)join(p,p.opp);
+  }
+}
+
+function stopSearch(){
+  if(!net)return;
+  clearInterval(net.timer);
+  client.unsubscribe([PREFIX+lobby,PREFIX+'p/'+net.id]);
+}
+
+function join(p,info){
+  const myId=net.id;
+  stopSearch();
+  net={id:myId};
+  opp={id:p.peer,name:cleanName(info.name),photo:cleanPhoto(info.photo)};
+  game={id:p.game,seen:Date.now(),away:false,end:null,timer:null};
+  client.subscribe(PREFIX+'g/'+game.id,{qos:1});
+  start('online',p.color);
+  tg?.HapticFeedback?.notificationOccurred('success');
+  game.timer=setInterval(()=>{
+    sync();
+    const silent=Date.now()-game.seen;
+    const away=!over&&silent>8000;
+    $('bClaim').classList.toggle('hidden',!(away&&silent>60000&&client.connected));
+    if(away!==game.away){game.away=away;draw()}
+  },2000);
+}
+
+// каждый раз отправляем все ходы: потерянное сообщение восстановится само
+function sync(){
+  if(game)send('g/'+game.id,{from:net.id,moves:history,end:game.end});
+}
+
+function onGame(d){
+  if(d.from!==opp.id)return;
+  game.seen=Date.now();
+  if(game.away){game.away=false;draw()}
+  // новые ходы соперника проверяем по правилам
+  while(!over&&G.turn!==me&&Array.isArray(d.moves)&&Array.isArray(d.moves[count])){
+    const [f,t,promo]=d.moves[count];
+    const m=legal(G).find(m=>m.f===f&&m.t===t&&(m.promo||'')===promo);
+    if(!m)break;
+    history.push([f,t,promo]);
+    apply(m);
+  }
+  if(!over&&d.end&&['resign','left'].includes(d.end.r)&&['w','b'].includes(d.end.w))finish(d.end.w,d.end.r);
+}
+
+function finish(winner,reason){
+  over={winner,text:reason==='resign'?'Сдача':'Игрок вышел'};
+  game.end={w:winner,r:reason};
+  $('bClaim').classList.add('hidden');
+  sync();draw();
+}
+
+function toMenu(){
+  session++;
+  stopSearch();
+  if(game){
+    clearInterval(game.timer);
+    client.unsubscribe(PREFIX+'g/'+game.id);
+  }
+  net=game=null;
+  show('menu');
+}
+
+/* ===== ДРУГ ПО ССЫЛКЕ ===== */
+const shareUrl=link=>'https://t.me/share/url?url='+encodeURIComponent(link)+'&text='+encodeURIComponent('Сыграем в шахматы?');
+function inviteFriend(){
+  if(APP_LINK.includes('ИМЯ_'))return alert('Впишите ссылку на мини-приложение в APP_LINK в index.html');
+  const room=randomId(),link=APP_LINK+'?startapp='+room;
+  findPlayer('host',room);
+  $('link').textContent=link;
+  $('bShare').onclick=()=>tg?.openTelegramLink?tg.openTelegramLink(shareUrl(link)):window.open(shareUrl(link));
+}
+
+$('bOnline').onclick=()=>findPlayer('any');
+$('bFriend').onclick=inviteFriend;
+$('bBot').onclick=()=>{toMenu();start('bot')};
+$('bLocal').onclick=()=>{toMenu();start('local')};
+$('bCancel').onclick=toMenu;
+$('bClaim').onclick=()=>finish(me,'left');
+$('bExit').onclick=()=>{
+  if(mode==='online'&&!over){
+    if(!confirm('Сдаться?'))return;
+    finish(other(me),'resign');
+  }
+  toMenu();
+};
+// открыли по ссылке друга
+const room=tg?.initDataUnsafe?.start_param;
+if(tg?.initData&&/^[0-9a-f]{24}$/.test(room||''))findPlayer('guest',room);
+</script>
+</body>
+</html>
